@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Обогреватель</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 12px;
+         background: var(--tg-theme-bg-color, #fff); color: var(--tg-theme-text-color, #000); }
+  #info { font-size: 15px; margin-bottom: 4px; }
+  #msg  { color: #d33; font-size: 14px; min-height: 18px; }
+  .box  { position: relative; height: 62vh; }
+</style>
+</head>
+<body>
+<div id="info">Загрузка…</div>
+<div id="msg"></div>
+<div class="box"><canvas id="chart"></canvas></div>
+
+<script>
+const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwnWyAtc1944TICAjmKCqrUjNIYKHcGfzSydEV8gUPbh0i2Et87p-NqpkHV8iQbauts/exec';   // тот же адрес, что в ESP32
+
+Telegram.WebApp.ready();
+Telegram.WebApp.expand();
+
+let chart = null;
+
+async function load() {
+  const msg = document.getElementById('msg');
+  try {
+    const initData = Telegram.WebApp.initData || '';
+    const url = SCRIPT_URL + '?action=data&n=288&initData=' + encodeURIComponent(initData);
+    const data = await (await fetch(url)).json();
+    if (!data.ok) {
+      msg.textContent = 'Нет доступа. Закрой приложение и открой его из бота заново.';
+      return;
+    }
+    msg.textContent = '';
+    draw(data.rows);
+  } catch (e) {
+    msg.textContent = 'Не загрузилось: ' + e;
+  }
+}
+
+function draw(rows) {
+  const info = document.getElementById('info');
+  if (!rows.length) { info.textContent = 'Данных пока нет'; return; }
+
+  const last = rows[rows.length - 1];
+  info.textContent = `Сейчас: ${last.temp.toFixed(1)} °C, ${last.hum.toFixed(0)} %, обогреватель ${last.relay ? 'ВКЛ' : 'выкл'} (${last.t})`;
+
+  if (chart) chart.destroy();
+  chart = new Chart(document.getElementById('chart'), {
+    type: 'line',
+    data: {
+      labels: rows.map(r => r.t),
+      datasets: [
+        { type: 'bar', label: 'Обогреватель', yAxisID: 'yR',
+          data: rows.map(r => (r.relay ? 1 : 0)),
+          backgroundColor: 'rgba(255, 159, 64, 0.3)',
+          barPercentage: 1, categoryPercentage: 1, borderWidth: 0 },
+        { label: 'Температура, °C', yAxisID: 'y', data: rows.map(r => r.temp),
+          borderColor: '#ff6384', pointRadius: 0, tension: 0.3 },
+        { label: 'Влажность, %', yAxisID: 'y1', data: rows.map(r => r.hum),
+          borderColor: '#36a2eb', pointRadius: 0, tension: 0.3 }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x:  { ticks: { maxTicksLimit: 8, autoSkip: true, maxRotation: 0 } },
+        y:  { position: 'left',  title: { display: true, text: '°C' } },
+        y1: { position: 'right', title: { display: true, text: '%' },
+              grid: { drawOnChartArea: false } },
+        yR: { display: false, min: 0, max: 1 }
+      },
+      plugins: {
+        tooltip: { callbacks: {
+          label: ctx => ctx.dataset.label === 'Обогреватель'
+            ? 'Обогреватель: ' + (ctx.raw ? 'вкл' : 'выкл')
+            : ctx.dataset.label + ': ' + ctx.formattedValue
+        } }
+      }
+    }
+  });
+}
+
+load();
+setInterval(load, 5 * 60 * 1000);
+</script>
+</body>
+</html>
