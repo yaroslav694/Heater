@@ -6,91 +6,241 @@
 <title>Обогреватель</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2/dist/chartjs-plugin-zoom.min.js"></script>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 12px;
-         background: var(--tg-theme-bg-color, #fff); color: var(--tg-theme-text-color, #000); }
-  #info { font-size: 15px; margin-bottom: 4px; }
-  #msg  { color: #d33; font-size: 14px; min-height: 18px; }
-  .box  { position: relative; height: 62vh; }
+  body { font-family: system-ui, sans-serif; margin: 10px;
+         background: var(--tg-theme-bg-color, #17212b);
+         color: var(--tg-theme-text-color, #f5f5f5); }
+  #info { font-size: 15px; }
+  #date { font-size: 16px; font-weight: 600; margin: 6px 0 2px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 14px; margin-bottom: 4px; }
+  .t { color: #ff6384; } .h { color: #36a2eb; } .o { color: #ff9f40; }
+  .box { position: relative; height: 60vh; }
+  #msg { color: #ff6b6b; font-size: 14px; min-height: 18px; }
 </style>
 </head>
 <body>
 <div id="info">Загрузка…</div>
-<div id="msg"></div>
+<div id="date"></div>
+<div class="controls">
+  <label class="t"><input type="checkbox" id="cbTemp" checked> Температура</label>
+  <label class="h"><input type="checkbox" id="cbHum" checked> Влажность</label>
+  <label class="o"><input type="checkbox" id="cbHeat" checked> Отопление</label>
+  <button id="reset">Сброс</button>
+</div>
 <div class="box"><canvas id="chart"></canvas></div>
+<div id="msg"></div>
 
 <script>
-const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwnWyAtc1944TICAjmKCqrUjNIYKHcGfzSydEV8gUPbh0i2Et87p-NqpkHV8iQbauts/exec';   // тот же адрес, что в ESP32
+const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwnWyAtc1944TICAjmKCqrUjNIYKHcGfzSydEV8gUPbh0i2Et87p-NqpkHV8iQbauts/exec';   // тот же адрес, что в ESP32 и в Code.gs
+const ROWS = 10080;                             // 7 дней при записи раз в минуту (при записи раз в 5 минут поставь 2016)
+const MIN_TEMP_SPAN = 8;                        // минимальный диапазон шкалы температуры, °C
+const MIN_HUM_SPAN = 25;                        // минимальный диапазон шкалы влажности, %
+const DAY = 24 * 3600 * 1000;
+const TZ = 'Europe/Kiev';
 
 Telegram.WebApp.ready();
 Telegram.WebApp.expand();
 
-let chart = null;
+Chart.defaults.color = Telegram.WebApp.themeParams.hint_color || '#8e9aa6';
+Chart.defaults.borderColor = 'rgba(128, 128, 128, 0.25)';
 
+const fmtDate = new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric' });
+const fmtTime = new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
+const fmtFull = new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+let chart = null;
+let D = null;               // данные: ts (мс), temp, hum, relay (0/1)
+let showHeater = true;      // показывать ли закраску «отопление»
+let userMoved = false;      // двигал ли пользователь график
+
+// ----- загрузка -----
 async function load() {
   const msg = document.getElementById('msg');
   try {
     const initData = Telegram.WebApp.initData || '';
-    const url = SCRIPT_URL + '?action=data&n=288&initData=' + encodeURIComponent(initData);
+    const url = SCRIPT_URL + '?action=data&n=' + ROWS + '&initData=' + encodeURIComponent(initData);
     const data = await (await fetch(url)).json();
     if (!data.ok) {
       msg.textContent = 'Нет доступа. Закрой приложение и открой его из бота заново.';
       return;
     }
     msg.textContent = '';
-    draw(data.rows);
+    D = data;
+    if (!D.ts.length) {
+      document.getElementById('info').textContent = 'Данных пока нет';
+      return;
+    }
+    if (!chart) createChart(); else updateChart();
+    showInfo();
   } catch (e) {
     msg.textContent = 'Не загрузилось: ' + e;
   }
 }
 
-function draw(rows) {
-  const info = document.getElementById('info');
-  if (!rows.length) { info.textContent = 'Данных пока нет'; return; }
+function showInfo() {
+  const n = D.ts.length - 1;
+  document.getElementById('info').textContent =
+    `Сейчас: ${D.temp[n].toFixed(1)} °C · ${Math.round(D.hum[n])} % · отопление ${D.relay[n] ? 'ВКЛ' : 'выкл'} · ${fmtTime.format(new Date(D.ts[n]))}`;
+}
 
-  const last = rows[rows.length - 1];
-  info.textContent = `Сейчас: ${last.temp.toFixed(1)} °C, ${last.hum.toFixed(0)} %, обогреватель ${last.relay ? 'ВКЛ' : 'выкл'} (${last.t})`;
+function points(arr) {
+  return D.ts.map((t, i) => ({ x: t, y: arr[i] }));
+}
 
-  if (chart) chart.destroy();
+function defaultXRange() {
+  const last = D.ts[D.ts.length - 1];
+  return { min: Math.max(D.ts[0], last - DAY), max: last };
+}
+
+// ----- график -----
+function createChart() {
+  const r = defaultXRange();
   chart = new Chart(document.getElementById('chart'), {
     type: 'line',
     data: {
-      labels: rows.map(r => r.t),
       datasets: [
-        { type: 'bar', label: 'Обогреватель', yAxisID: 'yR',
-          data: rows.map(r => (r.relay ? 1 : 0)),
-          backgroundColor: 'rgba(255, 159, 64, 0.3)',
-          barPercentage: 1, categoryPercentage: 1, borderWidth: 0 },
-        { label: 'Температура, °C', yAxisID: 'y', data: rows.map(r => r.temp),
-          borderColor: '#ff6384', pointRadius: 0, tension: 0.3 },
-        { label: 'Влажность, %', yAxisID: 'y1', data: rows.map(r => r.hum),
-          borderColor: '#36a2eb', pointRadius: 0, tension: 0.3 }
+        { label: 'Температура, °C', data: points(D.temp), yAxisID: 'y',
+          borderColor: '#ff6384', borderWidth: 2, pointRadius: 0, tension: 0.3 },
+        { label: 'Влажность, %', data: points(D.hum), yAxisID: 'y1',
+          borderColor: '#36a2eb', borderWidth: 2, pointRadius: 0, tension: 0.3 }
       ]
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      interaction: { mode: 'index', intersect: false },
+      animation: false,
+      interaction: { mode: 'nearest', axis: 'x', intersect: false },
       scales: {
-        x:  { ticks: { maxTicksLimit: 8, autoSkip: true, maxRotation: 0 } },
+        x: {
+          type: 'time',
+          min: r.min,
+          max: r.max,
+          time: { displayFormats: { minute: 'HH:mm', hour: 'HH:mm', day: 'HH:mm' } },
+          ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 7 }
+        },
         y:  { position: 'left',  title: { display: true, text: '°C' } },
-        y1: { position: 'right', title: { display: true, text: '%' },
-              grid: { drawOnChartArea: false } },
-        yR: { display: false, min: 0, max: 1 }
+        y1: { position: 'right', title: { display: true, text: '%' }, grid: { drawOnChartArea: false } }
       },
       plugins: {
+        legend: { display: false },
         tooltip: { callbacks: {
-          label: ctx => ctx.dataset.label === 'Обогреватель'
-            ? 'Обогреватель: ' + (ctx.raw ? 'вкл' : 'выкл')
-            : ctx.dataset.label + ': ' + ctx.formattedValue
-        } }
+          title: items => fmtFull.format(new Date(items[0].parsed.x)),
+          label: ctx => ` ${ctx.dataset.label}: ${ctx.formattedValue}`
+        } },
+        zoom: {
+          pan:  { enabled: true, mode: 'x', onPan: onUserView, onPanComplete: onUserView },
+          zoom: { wheel: { enabled: true }, pinch: { enabled: true }, mode: 'x',
+                  onZoom: onUserView, onZoomComplete: onUserView }
+        }
+      }
+    },
+    plugins: [heaterShade]
+  });
+  bindControls();
+  onView();
+}
+
+function updateChart() {
+  chart.data.datasets[0].data = points(D.temp);
+  chart.data.datasets[1].data = points(D.hum);
+  if (!userMoved) {
+    const r = defaultXRange();
+    chart.options.scales.x.min = r.min;
+    chart.options.scales.x.max = r.max;
+  }
+  onView();
+}
+
+function onUserView() {
+  userMoved = true;
+  onView();
+}
+
+// Дата над графиком и аккуратные шкалы под видимый отрезок
+function onView() {
+  if (!chart || !D) return;
+  const a = chart.scales.x.min;
+  const b = chart.scales.x.max;
+  const d1 = fmtDate.format(new Date(a));
+  const d2 = fmtDate.format(new Date(b));
+  document.getElementById('date').textContent = d1 === d2 ? d1 : d1 + ' – ' + d2;
+  fitAxis('y', D.temp, a, b, MIN_TEMP_SPAN, null);
+  fitAxis('y1', D.hum, a, b, MIN_HUM_SPAN, [0, 100]);
+  chart.update('none');
+}
+
+function fitAxis(axis, values, a, b, minSpan, clamp) {
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < D.ts.length; i++) {
+    if (D.ts[i] < a || D.ts[i] > b) continue;
+    if (values[i] < lo) lo = values[i];
+    if (values[i] > hi) hi = values[i];
+  }
+  if (lo === Infinity) return;
+  const span = Math.max(hi - lo + 2, minSpan);
+  const mid = (lo + hi) / 2;
+  let min = mid - span / 2;
+  let max = mid + span / 2;
+  if (clamp) { min = Math.max(min, clamp[0]); max = Math.min(max, clamp[1]); }
+  chart.options.scales[axis].min = min;
+  chart.options.scales[axis].max = max;
+}
+
+// Закраска периодов, когда обогреватель был включён
+const heaterShade = {
+  id: 'heaterShade',
+  beforeDatasetsDraw(c) {
+    if (!showHeater || !D) return;
+    const area = c.chartArea;
+    const x = c.scales.x;
+    const ctx = c.ctx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+    ctx.clip();
+    ctx.fillStyle = 'rgba(255, 159, 64, 0.25)';
+    let start = -1;
+    for (let i = 0; i <= D.ts.length; i++) {
+      const on = i < D.ts.length && D.relay[i] === 1;
+      if (on && start < 0) start = i;
+      if (!on && start >= 0) {
+        const x1 = x.getPixelForValue(D.ts[start]);
+        const x2 = x.getPixelForValue(D.ts[Math.min(i, D.ts.length - 1)]);
+        ctx.fillRect(x1, area.top, Math.max(x2 - x1, 1), area.bottom - area.top);
+        start = -1;
       }
     }
-  });
+    ctx.restore();
+  }
+};
+
+// ----- кнопки -----
+function bindControls() {
+  document.getElementById('cbTemp').onchange = e => toggleSeries(0, 'y', e.target.checked);
+  document.getElementById('cbHum').onchange  = e => toggleSeries(1, 'y1', e.target.checked);
+  document.getElementById('cbHeat').onchange = e => { showHeater = e.target.checked; chart.update('none'); };
+  document.getElementById('reset').onclick   = resetView;
+}
+
+function toggleSeries(index, axis, on) {
+  chart.setDatasetVisibility(index, on);
+  chart.options.scales[axis].display = on;
+  chart.update('none');
+}
+
+function resetView() {
+  userMoved = false;
+  const r = defaultXRange();
+  chart.options.scales.x.min = r.min;
+  chart.options.scales.x.max = r.max;
+  chart.update('none');
+  onView();
 }
 
 load();
-setInterval(load, 5 * 60 * 1000);
+setInterval(load, 60 * 1000);   // обновление раз в минуту
 </script>
 </body>
 </html>
