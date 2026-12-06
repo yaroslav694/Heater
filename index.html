@@ -7,41 +7,55 @@
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2/dist/chartjs-plugin-zoom.min.js"></script>
 <style>
   body { font-family: system-ui, sans-serif; margin: 10px;
          background: var(--tg-theme-bg-color, #17212b);
          color: var(--tg-theme-text-color, #f5f5f5); }
   #info { font-size: 15px; }
   #date { font-size: 16px; font-weight: 600; margin: 6px 0 2px; }
-  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 14px; margin-bottom: 4px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 14px; margin: 4px 0; }
   .t { color: #ff6384; } .h { color: #36a2eb; } .o { color: #ff9f40; }
-  .box { position: relative; height: 60vh; }
-  #msg { color: #ff6b6b; font-size: 14px; min-height: 18px; }
+  button { font-size: 15px; min-width: 44px; padding: 4px 8px; }
+  .box { position: relative; height: 56vh; }
+  #chart { display: block; touch-action: none; }
+  #msg { color: #ff6b6b; font-size: 14px; min-height: 18px; white-space: pre-wrap; }
 </style>
 </head>
 <body>
 <div id="info">Загрузка…</div>
 <div id="date"></div>
-<div class="controls">
+<div class="row">
   <label class="t"><input type="checkbox" id="cbTemp" checked> Температура</label>
   <label class="h"><input type="checkbox" id="cbHum" checked> Влажность</label>
   <label class="o"><input type="checkbox" id="cbHeat" checked> Отопление</label>
-  <button id="reset">Сброс</button>
+</div>
+<div class="row">
+  <button id="zin">+</button>
+  <button id="zout">−</button>
+  <button id="left">←</button>
+  <button id="right">→</button>
+  <button id="all">Всё</button>
+  <button id="now">Сейчас</button>
 </div>
 <div class="box"><canvas id="chart"></canvas></div>
 <div id="msg"></div>
 
 <script>
-const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxvCxm0RjYNfHkOiHq4WC9PLzuykCCyvU-RA8zX9FcFMpwpN9Vif8KvRafG1-MouSoI/exec';   // тот же адрес, что в ESP32 и в Code.gs
-const ROWS = 10080;                             // 7 дней при записи раз в минуту (при записи раз в 5 минут поставь 2016)
-const MIN_TEMP_SPAN = 8;                        // минимальный диапазон шкалы температуры, °C
-const MIN_HUM_SPAN = 25;                        // минимальный диапазон шкалы влажности, %
+window.onerror = m => { document.getElementById('msg').textContent = 'Ошибка: ' + m; };
+
+const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxvCxm0RjYNfHkOiHq4WC9PLzuykCCyvU-RA8zX9FcFMpwpN9Vif8KvRafG1-MouSoI/exec';
+const ROWS = 10080;                 // 7 дней при записи раз в минуту (при записи раз в 5 минут поставь 2016)
+const MIN_SPAN = 15 * 60 * 1000;    // самое сильное приближение: 15 минут
 const DAY = 24 * 3600 * 1000;
+const MIN_TEMP_SPAN = 8;            // минимальный диапазон шкалы температуры, °C
+const MIN_HUM_SPAN = 25;            // минимальный диапазон шкалы влажности, %
 const TZ = 'Europe/Kiev';
+const TIME_FORMATS = { millisecond: 'HH:mm:ss', second: 'HH:mm:ss', minute: 'HH:mm', hour: 'HH:mm',
+                       day: 'HH:mm', week: 'HH:mm', month: 'HH:mm', quarter: 'HH:mm', year: 'HH:mm' };
 
 Telegram.WebApp.ready();
 Telegram.WebApp.expand();
+if (Telegram.WebApp.disableVerticalSwipes) Telegram.WebApp.disableVerticalSwipes();
 
 Chart.defaults.color = Telegram.WebApp.themeParams.hint_color || '#8e9aa6';
 Chart.defaults.borderColor = 'rgba(128, 128, 128, 0.25)';
@@ -51,9 +65,15 @@ const fmtTime = new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, hour: '2-digit'
 const fmtFull = new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 
 let chart = null;
-let D = null;               // данные: ts (мс), temp, hum, relay (0/1)
-let showHeater = true;      // показывать ли закраску «отопление»
-let userMoved = false;      // двигал ли пользователь график
+let D = null;                  // ts (мс), temp, hum, relay (0/1)
+let DATA_MIN = 0, DATA_MAX = 0, MAX_SPAN = 0;
+let view = { min: 0, max: 0 }; // что видно сейчас
+let userMoved = false;         // если true, обновление данных не сдвигает вид
+let showHeater = true;
+let raf = 0;
+const touches = new Map();     // активные пальцы и указатели: id -> clientX
+let drag = null;               // перетаскивание одним пальцем
+let pinch = null;              // масштаб двумя пальцами
 
 // ----- загрузка -----
 async function load() {
@@ -61,22 +81,120 @@ async function load() {
   try {
     const initData = Telegram.WebApp.initData || '';
     const url = SCRIPT_URL + '?action=data&n=' + ROWS + '&initData=' + encodeURIComponent(initData);
-    const data = await (await fetch(url)).json();
-    if (!data.ok) {
+    const text = await (await fetch(url)).text();
+    let raw;
+    try {
+      raw = JSON.parse(text);
+    } catch (e) {
+      throw new Error('таблица вернула страницу вместо данных. Проверь Code.gs и новую версию развертывания');
+    }
+    if (!raw.ok) {
       msg.textContent = 'Нет доступа. Закрой приложение и открой его из бота заново.';
       return;
     }
+    if (!Array.isArray(raw.ts)) {
+      throw new Error('таблица отдаёт старый формат. Вставь новый Code.gs и сделай новую версию развертывания');
+    }
+    const keep = raw.ts.map((t, i) => (t > 0 ? i : -1)).filter(i => i >= 0);
+    D = {
+      ts: keep.map(i => raw.ts[i]),
+      temp: keep.map(i => raw.temp[i]),
+      hum: keep.map(i => raw.hum[i]),
+      relay: keep.map(i => raw.relay[i])
+    };
     msg.textContent = '';
-    D = data;
     if (!D.ts.length) {
       document.getElementById('info').textContent = 'Данных пока нет';
       return;
     }
+    DATA_MIN = Math.min(...D.ts);
+    DATA_MAX = Math.max(...D.ts);
+    MAX_SPAN = Math.max(DATA_MAX - DATA_MIN, MIN_SPAN);
     if (!chart) createChart(); else updateChart();
-    showInfo();
   } catch (e) {
-    msg.textContent = 'Не загрузилось: ' + e;
+    msg.textContent = 'Не загрузилось: ' + (e.message || e);
   }
+}
+
+// ----- вид: границы, масштаб, сдвиг -----
+function points(arr) {
+  return D.ts.map((t, i) => ({ x: t, y: arr[i] }));
+}
+
+function defaultView() {
+  const span = Math.max(MIN_SPAN, Math.min(DAY, DATA_MAX - DATA_MIN));
+  return { min: DATA_MAX - span, max: DATA_MAX };
+}
+
+// Вид не уходит за данные, не меньше 15 минут и не больше всех данных
+function clampView(min, max) {
+  const span = Math.min(Math.max(max - min, MIN_SPAN), MAX_SPAN);
+  let lo = Math.max(min, DATA_MIN);
+  if (lo + span > DATA_MAX) lo = DATA_MAX - span;
+  if (lo < DATA_MIN) lo = DATA_MIN;
+  return { min: lo, max: lo + span };
+}
+
+function setView(min, max) {
+  userMoved = true;
+  view = clampView(min, max);
+  scheduleRender();
+}
+
+function zoomAt(center, factor) {
+  const span = view.max - view.min;
+  const newSpan = Math.min(Math.max(span * factor, MIN_SPAN), MAX_SPAN);
+  const min = center - (center - view.min) * (newSpan / span);
+  setView(min, min + newSpan);
+}
+
+function panBy(ms) {
+  setView(view.min + ms, view.max + ms);
+}
+
+function valueAtX(x) {
+  const a = chart.chartArea;
+  return view.min + (x - a.left) / a.width * (view.max - view.min);
+}
+
+function scheduleRender() {
+  if (raf) return;
+  raf = requestAnimationFrame(() => { raf = 0; applyView(); });
+}
+
+function applyView() {
+  if (!chart) return;
+  chart.options.scales.x.min = view.min;
+  chart.options.scales.x.max = view.max;
+  fitAxis('y', D.temp, view.min, view.max, MIN_TEMP_SPAN, null);
+  fitAxis('y1', D.hum, view.min, view.max, MIN_HUM_SPAN, [0, 100]);
+  chart.update('none');
+  updateHeader();
+}
+
+function updateHeader() {
+  const d1 = fmtDate.format(new Date(view.min));
+  const d2 = fmtDate.format(new Date(view.max));
+  document.getElementById('date').textContent = d1 === d2 ? d1 : d1 + ' – ' + d2;
+}
+
+// Шкала подстраивается под видимый отрезок, но не растягивается сильнее minSpan
+function fitAxis(axis, values, a, b, minSpan, clamp) {
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < D.ts.length; i++) {
+    if (D.ts[i] < a || D.ts[i] > b) continue;
+    const v = values[i];
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (!isFinite(lo) || !isFinite(hi)) return;
+  const span = Math.max(hi - lo + 2, minSpan);
+  const mid = (lo + hi) / 2;
+  let min = mid - span / 2;
+  let max = mid + span / 2;
+  if (clamp) { min = Math.max(min, clamp[0]); max = Math.min(max, clamp[1]); }
+  chart.options.scales[axis].min = min;
+  chart.options.scales[axis].max = max;
 }
 
 function showInfo() {
@@ -85,18 +203,9 @@ function showInfo() {
     `Сейчас: ${D.temp[n].toFixed(1)} °C · ${Math.round(D.hum[n])} % · отопление ${D.relay[n] ? 'ВКЛ' : 'выкл'} · ${fmtTime.format(new Date(D.ts[n]))}`;
 }
 
-function points(arr) {
-  return D.ts.map((t, i) => ({ x: t, y: arr[i] }));
-}
-
-function defaultXRange() {
-  const last = D.ts[D.ts.length - 1];
-  return { min: Math.max(D.ts[0], last - DAY), max: last };
-}
-
 // ----- график -----
 function createChart() {
-  const r = defaultXRange();
+  view = defaultView();
   chart = new Chart(document.getElementById('chart'), {
     type: 'line',
     data: {
@@ -113,13 +222,9 @@ function createChart() {
       animation: false,
       interaction: { mode: 'nearest', axis: 'x', intersect: false },
       scales: {
-        x: {
-          type: 'time',
-          min: r.min,
-          max: r.max,
-          time: { displayFormats: { minute: 'HH:mm', hour: 'HH:mm', day: 'HH:mm' } },
-          ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 7 }
-        },
+        x: { type: 'time', min: view.min, max: view.max,
+             time: { displayFormats: TIME_FORMATS },
+             ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 6 } },
         y:  { position: 'left',  title: { display: true, text: '°C' } },
         y1: { position: 'right', title: { display: true, text: '%' }, grid: { drawOnChartArea: false } }
       },
@@ -128,67 +233,28 @@ function createChart() {
         tooltip: { callbacks: {
           title: items => fmtFull.format(new Date(items[0].parsed.x)),
           label: ctx => ` ${ctx.dataset.label}: ${ctx.formattedValue}`
-        } },
-        zoom: {
-          pan:  { enabled: true, mode: 'x', onPan: onUserView, onPanComplete: onUserView },
-          zoom: { wheel: { enabled: true }, pinch: { enabled: true }, mode: 'x',
-                  onZoom: onUserView, onZoomComplete: onUserView }
-        }
+        } }
       }
     },
     plugins: [heaterShade]
   });
   bindControls();
-  onView();
+  bindGestures();
+  applyView();
+  showInfo();
 }
 
 function updateChart() {
   chart.data.datasets[0].data = points(D.temp);
   chart.data.datasets[1].data = points(D.hum);
-  if (!userMoved) {
-    const r = defaultXRange();
-    chart.options.scales.x.min = r.min;
-    chart.options.scales.x.max = r.max;
+  if (touches.size === 0) {
+    view = userMoved ? clampView(view.min, view.max) : defaultView();
   }
-  onView();
+  applyView();
+  showInfo();
 }
 
-function onUserView() {
-  userMoved = true;
-  onView();
-}
-
-// Дата над графиком и аккуратные шкалы под видимый отрезок
-function onView() {
-  if (!chart || !D) return;
-  const a = chart.scales.x.min;
-  const b = chart.scales.x.max;
-  const d1 = fmtDate.format(new Date(a));
-  const d2 = fmtDate.format(new Date(b));
-  document.getElementById('date').textContent = d1 === d2 ? d1 : d1 + ' – ' + d2;
-  fitAxis('y', D.temp, a, b, MIN_TEMP_SPAN, null);
-  fitAxis('y1', D.hum, a, b, MIN_HUM_SPAN, [0, 100]);
-  chart.update('none');
-}
-
-function fitAxis(axis, values, a, b, minSpan, clamp) {
-  let lo = Infinity, hi = -Infinity;
-  for (let i = 0; i < D.ts.length; i++) {
-    if (D.ts[i] < a || D.ts[i] > b) continue;
-    if (values[i] < lo) lo = values[i];
-    if (values[i] > hi) hi = values[i];
-  }
-  if (lo === Infinity) return;
-  const span = Math.max(hi - lo + 2, minSpan);
-  const mid = (lo + hi) / 2;
-  let min = mid - span / 2;
-  let max = mid + span / 2;
-  if (clamp) { min = Math.max(min, clamp[0]); max = Math.min(max, clamp[1]); }
-  chart.options.scales[axis].min = min;
-  chart.options.scales[axis].max = max;
-}
-
-// Закраска периодов, когда обогреватель был включён
+// Оранжевые полосы: когда обогреватель был включён
 const heaterShade = {
   id: 'heaterShade',
   beforeDatasetsDraw(c) {
@@ -221,7 +287,12 @@ function bindControls() {
   document.getElementById('cbTemp').onchange = e => toggleSeries(0, 'y', e.target.checked);
   document.getElementById('cbHum').onchange  = e => toggleSeries(1, 'y1', e.target.checked);
   document.getElementById('cbHeat').onchange = e => { showHeater = e.target.checked; chart.update('none'); };
-  document.getElementById('reset').onclick   = resetView;
+  document.getElementById('zin').onclick   = () => zoomAt((view.min + view.max) / 2, 1 / 1.5);
+  document.getElementById('zout').onclick  = () => zoomAt((view.min + view.max) / 2, 1.5);
+  document.getElementById('left').onclick  = () => panBy(-(view.max - view.min) * 0.3);
+  document.getElementById('right').onclick = () => panBy((view.max - view.min) * 0.3);
+  document.getElementById('all').onclick   = () => setView(DATA_MIN, DATA_MAX);
+  document.getElementById('now').onclick   = () => { userMoved = false; view = defaultView(); applyView(); };
 }
 
 function toggleSeries(index, axis, on) {
@@ -230,13 +301,57 @@ function toggleSeries(index, axis, on) {
   chart.update('none');
 }
 
-function resetView() {
-  userMoved = false;
-  const r = defaultXRange();
-  chart.options.scales.x.min = r.min;
-  chart.options.scales.x.max = r.max;
-  chart.update('none');
-  onView();
+// ----- жесты: палец или мышь (сдвиг), два пальца или колесо (масштаб) -----
+function bindGestures() {
+  const canvas = document.getElementById('chart');
+  const localX = clientX => clientX - canvas.getBoundingClientRect().left;
+
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture(e.pointerId);
+    touches.set(e.pointerId, e.clientX);
+    if (touches.size === 1) {
+      drag = { x0: localX(e.clientX), min0: view.min, span0: view.max - view.min };
+      pinch = null;
+    } else if (touches.size === 2) {
+      const [a, b] = [...touches.values()];
+      pinch = { d0: Math.abs(a - b) || 1, min0: view.min, span0: view.max - view.min,
+                c0: valueAtX(localX((a + b) / 2)) };
+      drag = null;
+    }
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!touches.has(e.pointerId)) return;
+    touches.set(e.pointerId, e.clientX);
+    if (touches.size === 1 && drag) {
+      const shift = -(localX(e.clientX) - drag.x0) / chart.chartArea.width * drag.span0;
+      setView(drag.min0 + shift, drag.min0 + shift + drag.span0);
+    } else if (touches.size === 2 && pinch) {
+      const [a, b] = [...touches.values()];
+      const factor = pinch.d0 / (Math.abs(a - b) || 1);
+      const span = Math.min(Math.max(pinch.span0 * factor, MIN_SPAN), MAX_SPAN);
+      const min = pinch.c0 - (pinch.c0 - pinch.min0) * (span / pinch.span0);
+      setView(min, min + span);
+    }
+  });
+
+  const endPointer = e => {
+    touches.delete(e.pointerId);
+    pinch = null;
+    if (touches.size === 1) {
+      const [clientX] = [...touches.values()];
+      drag = { x0: localX(clientX), min0: view.min, span0: view.max - view.min };
+    } else {
+      drag = null;
+    }
+  };
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoomAt(valueAtX(localX(e.clientX)), Math.exp(e.deltaY * 0.0015));
+  }, { passive: false });
 }
 
 load();
